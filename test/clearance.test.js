@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { issuePolicy, permitAt, readPolicy } from '../clearance/decisions.js';
+import { configure } from '../intake/database.js';
+import { installPolicy, reap } from '../intake/lifecycle.js';
+import { receive } from '../intake/stage.js';
+import { overview, progress, readReleased, trail } from '../intake/view.js';
+import { exportEvidence } from '../proof/archive.js';
+import { verifyEvidence } from '../proof/receipts.js';
+import { objectHash } from '../protocol/value.js';
+import { policyTerms } from '../scripts/demonstration.js';
+import { prepare, refused } from './setup.js';
+
+test('receiving requires an independently fixed trust digest and authentic current policy', t => {
+  const setup = prepare(t);
+  const { db } = setup.vault('institute', { bytes: 20000, transfers: 4 }, false);
+  const bundle = setup.draft('policy-required');
+  refused(() => setup.accept(db, bundle), 'state');
+  assert.equal(overview(db).clock, 0);
+  const trust = '0'.repeat(64);
+  refused(() => configure(db, setup.config, 'institute', trust, { bytes: 20000, transfers: 4 }), 'trust');
+  refused(() => configure(db, setup.config, 'lab', setup.trust, { bytes: 20000, transfers: 4 }), 'trust');
+  refused(() => configure(db, setup.config, 'institute', setup.trust, { bytes: 40000, transfers: 4 }), 'trust');
+  assert.equal(configure(db, setup.config, 'institute', setup.trust, { bytes: 20000, transfers: 4 }).replayed, true);
+  const policy = setup.policy;
+  refused(() => installPolicy(db, policy, 9), 'window');
+  const saved = installPolicy(db, policy, 10);
+  assert.equal(saved.epoch, 1);
+  assert.equal(saved.hash, objectHash(policy));
+  assert.equal(installPolicy(db, policy, 11).replayed, true);
+  assert.equal(setup.accept(db, bundle).state, 'staged');
+  assert.equal(trail(db).entries.filter(event => event.kind === 'policy').length, 1);
+});
+
+test('policy change cannot skip, fork, roll back or erase earlier withdrawal', t => {
+  const s = prepare(t);
+  const { db } = s.vault();
+  const target = s.grant('chain-one');
+  const h = objectHash(target);
+  const second = s.next(s.policy, [h], 25);
+  const third = s.next(second, [h], 26);
+  refused(() => installPolicy(db, third, 26), 'sequence');
+  refused(() => installPolicy(db, second, 24), 'window');
+  assert.equal(overview(db).clock, 10);
+  assert.equal(installPolicy(db, second, 25).epoch, 2);
+  refused(() => installPolicy(db, s.policy, 26), 'sequence');
+  refused(() => installPolicy(db, s.next(second, [], 26), 26), 'sequence');
+  const fork = issuePolicy(s.config, { ...policyTerms(second, [h], 26), previous: 'f'.repeat(64) },
+    s.keys.authority);
+  refused(() => installPolicy(db, fork, 26), 'sequence');
+  const backwards = s.next(second, [h], 22);
+  refused(() => installPolicy(db, backwards, 26), 'sequence');
+  assert.equal(installPolicy(db, third, 27).epoch, 3);
+  assert.equal(readPolicy(s.config, third).revoked[0], h);
+  refused(() => permitAt(s.config, target, third, 28), 'revoked');
+  assert.equal(overview(db).policy.epoch, 3);
+});
+
+test('revocation evicts only affected staged data and cannot rewrite issued history', t => {
+  const s = prepare(t);
+  const { db } = s.vault();
+  const earlier = s.draft('released');
+  const staged = s.draft('withdrawn');
+  const unaffected = s.draft('stays');
+  s.accept(db, earlier);
+  s.all(db, earlier);
+  const first = s.done(db, earlier);
+  s.accept(db, staged, 24);
+  s.accept(db, unaffected, 25);
+  s.all(db, staged, 26, [staged.packets[0]]);
+  s.all(db, unaffected, 27, [unaffected.packets[0]]);
+  const newPolicy = s.next(s.policy, [objectHash(staged.grant), objectHash(earlier.grant)], 29);
+  assert.deepEqual(installPolicy(db, newPolicy, 29).purged, [staged.hash]);
+  assert.equal(progress(db, staged.hash).state, 'revoked');
+  assert.equal(progress(db, staged.hash).arrived, 0);
+  assert.equal(progress(db, unaffected.hash).arrived, 1);
+  assert.equal(overview(db).quarantine.transfers, 1);
+  refused(() => receive(db, staged.packets[1], 30, s.keys.instituteBox), 'state');
+  refused(() => readReleased(db, staged.hash, 'abstract.txt'), 'state');
+  assert.deepEqual(s.done(db, earlier, 30).receipt, first.receipt);
+  const original = exportEvidence(db, earlier.hash);
+  assert.equal(original.chain.length, 1);
+  assert.equal(verifyEvidence(s.config, s.config.receivers[0], original).epoch, 1);
+  s.all(db, unaffected, 31);
+  const done = s.done(db, unaffected, 32);
+  assert.equal(done.receipt.body.epoch, 2);
+  assert.equal(overview(db).releases.publications, 2);
+});
+
+test('different recipient and expired permits cannot consume scarce reservation', t => {
+  const s = prepare(t);
+  const { db } = s.vault();
+  const { db: other } = s.vault('lab');
+  const b = s.draft('scope-lab', { receiver: 'lab', end: 24 });
+  refused(() => s.accept(db, b), 'identity');
+  assert.equal(overview(db).quarantine.transfers, 0);
+  s.accept(other, b);
+  s.all(other, b, 22, [b.packets[0]]);
+  refused(() => s.done(other, b, 24), 'window');
+  assert.equal(overview(other).clock, 22);
+  assert.deepEqual(reap(other, 24).expired, [b.hash]);
+  assert.equal(progress(other, b.hash).state, 'expired');
+  assert.equal(overview(other).quarantine.reserved, 0);
+  assert.equal(overview(other).quarantine.encryptedBytes, 0);
+  refused(() => s.accept(other, b, 25), 'window');
+  assert.deepEqual(reap(other, 25).expired, []);
+  refused(() => reap(other, 24), 'clock');
+});
